@@ -501,7 +501,12 @@ async function processFile(tms, run, file, mtUid, setup) {
       }
 
       if (typeof tms.setJobsStatus === 'function') {
-        await tms.setJobsStatus({ projectUid, jobParts: parts, status: 'COMPLETED' });
+        try {
+          await tms.setJobsStatus({ projectUid, jobParts: parts, status: 'COMPLETED' });
+        } catch (err) {
+          // Metadata failure must be visible without discarding a valid download.
+          console.warn(`[pipeline] Could not update job status for project ${projectUid}:`, err.message);
+        }
         if (!setup?.singleStep) {
           await new Promise((r) => setTimeout(r, 1500));
         }

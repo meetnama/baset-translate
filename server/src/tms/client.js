@@ -402,9 +402,9 @@ class LiveTmsClient {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         jobs: jobParts.map((j) => ({ uid: j.uid })),
-        status,
+        requestedStatus: status,
       }),
-    }).catch(() => null);
+    });
   }
 
   /**
