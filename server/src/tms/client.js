@@ -231,6 +231,25 @@ class LiveTmsClient {
   }
 
   async createJob({ projectUid, fileBuffer, fileName, targetLangs }) {
+    // The application explicitly pre-translates each workflow step. A template
+    // may also start translation on import, creating two competing requests.
+    // Change only this new project's trigger; preserve its other preferences.
+    const settingsPath = `/api2/v1/projects/${projectUid}/preTranslateSettings`;
+    const settings = await this._request('GET', settingsPath);
+    if (typeof settings?.preTranslateOnJobCreation !== 'boolean') {
+      throw new Error('Could not verify automatic translation settings before importing the file.');
+    }
+    if (settings.preTranslateOnJobCreation) {
+      await this._request('PUT', settingsPath, {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...settings, preTranslateOnJobCreation: false }),
+      });
+      const updated = await this._request('GET', settingsPath);
+      if (updated?.preTranslateOnJobCreation !== false) {
+        throw new Error('Could not disable automatic translation before importing the file.');
+      }
+    }
+
     const memsource = JSON.stringify({ targetLangs });
     const disposition = `filename*=UTF-8''${encodeURIComponent(fileName)}`;
     return this._request('POST', `/api2/v1/projects/${projectUid}/jobs`, {
