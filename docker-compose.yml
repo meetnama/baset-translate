@@ -5,6 +5,9 @@ services:
       - "8787:8787"
     env_file:
       - .env
+    environment:
+      # The container must listen on all addresses; the local default is 127.0.0.1 only.
+      HOST: 0.0.0.0
     volumes:
       - translate-data:/app/data
     restart: unless-stopped

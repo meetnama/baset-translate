@@ -10,55 +10,43 @@ const translateRoutes = require('./routes/translate');
 const customerRoutes = require('./routes/customers');
 const wordStatsRoutes = require('./routes/wordStats');
 const adminSyncRoutes = require('./routes/adminSync');
+const pipeline = require('./services/pipeline');
 
 fs.mkdirSync(config.dataDir, { recursive: true });
 fs.mkdirSync(config.runsDir, { recursive: true });
 
 const app = express();
 
-let lastHeartbeatAt = 0;
+const { createLocalLifecycle, shutdownRequestAllowed } = require('./util/localLifecycle');
+
+// Local only. Never stops while a translation is running (pipeline.hasActiveRun).
+const lifecycle = createLocalLifecycle({ isBusy: () => pipeline.hasActiveRun() });
 let watchdog = null;
-let pendingShutdown = null;
-const HEARTBEAT_TIMEOUT_MS = 45000;
-const SHUTDOWN_GRACE_MS = 2500;
-
-function cancelPendingShutdown() {
-  if (pendingShutdown) {
-    clearTimeout(pendingShutdown);
-    pendingShutdown = null;
-  }
-}
-
-function scheduleShutdown(reason) {
-  if (config.hosted) return;
-  cancelPendingShutdown();
-  pendingShutdown = setTimeout(() => {
-    console.log(`${reason} — shutting down.`);
-    process.exit(0);
-  }, SHUTDOWN_GRACE_MS);
-}
 
 function armWatchdog() {
   if (watchdog) clearInterval(watchdog);
-  watchdog = setInterval(() => {
-    if (!lastHeartbeatAt) return;
-    if (Date.now() - lastHeartbeatAt > HEARTBEAT_TIMEOUT_MS) {
-      console.log('No browser heartbeat — shutting down.');
-      process.exit(0);
-    }
-  }, 5000);
+  watchdog = setInterval(() => lifecycle.checkHeartbeat(), 5000);
 }
 
 const { createCorsOriginChecker } = require('./util/corsAllowlist');
-const { useSharedLoginLimitStore } = require('./util/loginRateLimit');
+const { useSharedLoginLimitStore, setTrustForwardedFor } = require('./util/loginRateLimit');
 useSharedLoginLimitStore(path.join(config.dataDir, 'login-rate-limit.json'));
+setTrustForwardedFor(config.trustForwardedFor);
+
+const corsOriginChecker = createCorsOriginChecker(config.corsOrigin, {
+  hosted: config.hosted,
+  renderUrl: process.env.RENDER_EXTERNAL_URL || process.env.RENDER_SERVICE_URL || '',
+});
+
+function originAllowed(origin) {
+  let ok = false;
+  corsOriginChecker(origin, (_err, allowed) => { ok = Boolean(allowed); });
+  return ok;
+}
 
 app.use(
   cors({
-    origin: createCorsOriginChecker(config.corsOrigin, {
-      hosted: config.hosted,
-      renderUrl: process.env.RENDER_EXTERNAL_URL || process.env.RENDER_SERVICE_URL || '',
-    }),
+    origin: corsOriginChecker,
     credentials: true,
   })
 );
@@ -76,20 +64,17 @@ app.use('/api', (req, res, next) => {
 });
 
 app.post('/api/heartbeat', (_req, res) => {
-  lastHeartbeatAt = Date.now();
-  cancelPendingShutdown();
+  lifecycle.heartbeat();
   res.json({ ok: true });
 });
 
-app.post('/api/shutdown', (_req, res) => {
+// POST only, and only from this app's page: another website cannot stop the local server.
+app.post('/api/shutdown', (req, res) => {
   if (config.hosted) return res.json({ ok: true, ignored: true });
-  scheduleShutdown('Browser closed');
-  res.json({ ok: true });
-});
-
-app.get('/api/shutdown', (_req, res) => {
-  if (config.hosted) return res.json({ ok: true, ignored: true });
-  scheduleShutdown('Browser closed');
+  if (!shutdownRequestAllowed(req, originAllowed)) {
+    return res.status(403).json({ error: 'Shutdown is allowed only from this app.' });
+  }
+  lifecycle.requestShutdown('Browser closed');
   res.json({ ok: true });
 });
 
@@ -169,8 +154,8 @@ if (config.hosted && (!config.auth.secret || config.auth.secret === DEFAULT_AUTH
   process.exit(1);
 }
 
-const server = app.listen(config.port, () => {
-  console.log(`${config.appName} listening on http://localhost:${config.port} (${config.mode})`);
+function onListening() {
+  console.log(`${config.appName} listening on http://${config.host || 'localhost'}:${config.port} (${config.mode})`);
   if (config.hosted) {
     console.log('Hosted mode — browser close will not shut down the server.');
   } else {
@@ -182,7 +167,12 @@ const server = app.listen(config.port, () => {
   } else {
     console.log('Auth disabled — set AUTH_ADMIN_USER and AUTH_ADMIN_PASSWORD in .env to create the first admin.');
   }
-});
+}
+
+// Local: listen on this computer only (127.0.0.1). Hosted / Docker: config.host decides.
+const server = config.host
+  ? app.listen(config.port, config.host, onListening)
+  : app.listen(config.port, onListening);
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
@@ -191,3 +181,16 @@ server.on('error', (err) => {
   }
   throw err;
 });
+
+// Auto-reload on backend source changes; never fires while a run is active.
+// Local mode only — hosted deployments are managed by the hosting platform.
+if (!config.hosted) {
+  const autoReload = require('./watchdog');
+  autoReload.createWatcher({
+    root: __dirname,
+    port: config.port,
+    isBusy: () => pipeline.hasActiveRun(),
+    gracefulStop: (done) => server.close(() => done()),
+    logPath: path.join(config.dataDir, 'auto-reload.log'),
+  });
+}

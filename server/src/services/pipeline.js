@@ -22,6 +22,14 @@ const { publicErrorText } = require('../util/publicError');
 /** @type {Map<string, object>} */
 const runs = new Map();
 
+/** True while any run is queued or processing (auto-reload busy gate). */
+function hasActiveRun() {
+  for (const run of runs.values()) {
+    if (run.status !== 'completed' && run.status !== 'failed') return true;
+  }
+  return false;
+}
+
 /** True for 0-byte files and UTF-8 BOM-only (EF BB BF) uploads. */
 function isEmptyUploadBuffer(buffer) {
   if (!buffer || buffer.length === 0) return true;
@@ -104,7 +112,125 @@ function collectJobUids(importResult, asyncFinished, listedJobs) {
   return jobUids;
 }
 
-const RUN_TTL_MS = 6 * 60 * 60 * 1000;
+// How long a finished run (and its folder in data/runs) is kept. RUN_RETENTION_HOURS overrides.
+const RUN_TTL_MS = Math.max(1, Number(process.env.RUN_RETENTION_HOURS) || 24) * 60 * 60 * 1000;
+
+// Every run folder made since 27 Nov 2026 holds this file. Only such folders are ever
+// deleted, so run folders made before that date are never touched.
+const RUN_FILE = '.lingotrust-run.json';
+
+function isInside(parent, child) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** Saves what is needed to show and download this run after a restart. */
+function saveRun(run) {
+  if (!run?.runDir) return;
+  const data = {
+    id: run.id,
+    status: run.status,
+    progress: run.progress,
+    sourceLang: run.sourceLang,
+    targetLangs: run.targetLangs,
+    setupId: run.setupId,
+    username: run.username,
+    singleStep: Boolean(run.singleStep),
+    createdAt: run.createdAt,
+    files: run.files.map((f) => ({
+      id: f.id,
+      name: f.name,
+      status: f.status,
+      error: f.error || null,
+      downloadPath: f.downloadPath ? path.basename(f.downloadPath) : null,
+      downloadName: f.downloadName || null,
+      downloads: (f.downloads || []).map((d) => ({
+        id: d.id,
+        name: d.name,
+        path: path.basename(d.path || ''),
+        step: d.step,
+        stepName: d.stepName,
+        lang: d.lang,
+      })),
+    })),
+  };
+  const file = path.join(run.runDir, RUN_FILE);
+  try {
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    console.warn(`[run ${run.id}] could not save run state:`, err.message);
+  }
+}
+
+function removeRunDir(dir) {
+  // Only folders this version created (they hold RUN_FILE), and only inside data/runs.
+  if (!isInside(config.runsDir, dir) || !fs.existsSync(path.join(dir, RUN_FILE))) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (err) {
+    console.warn('[pipeline] could not remove old run folder:', err.message);
+  }
+}
+
+const RESTART_MESSAGE = 'The app was restarted before this file finished. Start the translation again.';
+
+/** Brings back recent runs after a restart; removes expired ones made by this version. */
+function restoreRuns() {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(config.runsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - RUN_TTL_MS;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(config.runsDir, entry.name);
+    const file = path.join(dir, RUN_FILE);
+    if (!fs.existsSync(file)) continue; // older folder: left alone
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    const created = Date.parse(data?.createdAt || '') || 0;
+    if (!data?.id || data.id !== entry.name || !created) continue;
+    if (created < cutoff) {
+      removeRunDir(dir);
+      continue;
+    }
+    const inDir = (name) => {
+      if (!name) return null;
+      const full = path.join(dir, path.basename(String(name)));
+      return isInside(dir, full) && fs.existsSync(full) ? full : null;
+    };
+    const run = {
+      ...data,
+      runDir: dir,
+      files: (data.files || []).map((f) => {
+        const downloads = (f.downloads || [])
+          .map((d) => ({ ...d, path: inDir(d.path) }))
+          .filter((d) => d.path);
+        const downloadPath = inDir(f.downloadPath);
+        const ready = f.status === 'ready' && (downloads.length || downloadPath);
+        return {
+          ...f,
+          status: ready ? 'ready' : 'failed',
+          error: ready ? null : (f.status === 'failed' && f.error ? f.error : RESTART_MESSAGE),
+          downloads,
+          downloadPath,
+          path: null,
+          _jobParts: [],
+        };
+      }),
+    };
+    setProgress(run);
+    runs.set(run.id, run);
+  }
+}
 
 function pruneOldRuns() {
   const cutoff = Date.now() - RUN_TTL_MS;
@@ -113,6 +239,7 @@ function pruneOldRuns() {
     const done = run.status === 'completed' || run.status === 'failed';
     if (done && created && created < cutoff) {
       runs.delete(id);
+      if (run.runDir) removeRunDir(run.runDir);
     }
   }
 }
@@ -245,6 +372,7 @@ async function createRun({ files, sourceLang, targetLangs, setupId, username, qu
   };
 
   runs.set(id, run);
+  saveRun(run);
   processRun(run).catch((err) => {
     console.error(`[run ${id}] fatal`, err.message);
     run.status = 'failed';
@@ -256,6 +384,7 @@ async function createRun({ files, sourceLang, targetLangs, setupId, username, qu
     });
     if (owner) releaseRunQuota(owner, id);
     setProgress(run);
+    saveRun(run);
   });
 
   return publicRun(run);
@@ -303,6 +432,7 @@ async function processRun(run) {
   for (const file of run.files) {
     file.status = 'processing';
     setProgress(run);
+    saveRun(run);
     try {
       await processFile(tms, run, file, mtUid, setup);
       file.status = 'ready';
@@ -315,6 +445,7 @@ async function processRun(run) {
       if (run.username) releaseQuotaReservation(run.username, `${run.id}:${file.id}`);
     }
     setProgress(run);
+    saveRun(run);
   }
 }
 
@@ -586,8 +717,16 @@ async function processFile(tms, run, file, mtUid, setup) {
   }
 }
 
+restoreRuns();
+// Hourly clean-up of expired runs (does not keep the process alive).
+setInterval(pruneOldRuns, 60 * 60 * 1000).unref();
+
 module.exports = {
   createRun,
+  restoreRuns,
+  pruneOldRuns,
+  RUN_FILE,
+  hasActiveRun,
   getRun,
   getRunInternal,
   publicRun,

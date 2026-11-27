@@ -13,20 +13,34 @@ router.post('/admin/import-local-data', requireAuth, requireAdmin, (req, res) =>
   const body = req.body || {};
   const out = {};
 
-  if (body.users != null) {
-    const result = importUsersSnapshot(body.users);
-    if (!result.ok) return res.status(400).json({ error: result.error });
-    out.users = result.count;
+  // Check shapes first: a wrong shape used to silently replace saved data with nothing.
+  if (body.users != null && (!Array.isArray(body.users) || !body.users.length)) {
+    return res.status(400).json({ error: 'users array required.' });
   }
+  if (body.customers != null && !Array.isArray(body.customers)) {
+    return res.status(400).json({ error: 'customers must be a list.' });
+  }
+  const records = body.wordStats == null
+    ? null
+    : Array.isArray(body.wordStats)
+      ? body.wordStats
+      : body.wordStats.records;
+  if (body.wordStats != null && !Array.isArray(records)) {
+    return res.status(400).json({ error: 'wordStats must be a list.' });
+  }
+
+  // Customers go first: user process assignments are checked against the customer list.
   if (body.customers != null) {
     const result = importCustomersSnapshot(body.customers);
     if (!result.ok) return res.status(400).json({ error: result.error });
     out.customers = result.count;
   }
+  if (body.users != null) {
+    const result = importUsersSnapshot(body.users);
+    if (!result.ok) return res.status(400).json({ error: result.error });
+    out.users = result.count;
+  }
   if (body.wordStats != null) {
-    const records = Array.isArray(body.wordStats)
-      ? body.wordStats
-      : body.wordStats.records;
     const result = importWordStatsSnapshot(records);
     if (!result.ok) return res.status(400).json({ error: result.error });
     out.wordStats = result.count;

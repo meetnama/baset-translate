@@ -8,7 +8,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://localhost:8787',
+      // 127.0.0.1: the local server listens there only (Node may try IPv6 ::1 for "localhost").
+      '/api': 'http://127.0.0.1:8787',
     },
   },
   build: {

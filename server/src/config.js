@@ -10,6 +10,20 @@ module.exports = {
   hosted:
     String(process.env.RENDER || '').toLowerCase() === 'true'
     || String(process.env.HOSTED || '').toLowerCase() === 'true',
+  // Address to listen on. Local default is this computer only; hosted keeps all addresses.
+  // Docker sets HOST=0.0.0.0 (docker-compose.yml / Dockerfile).
+  host: (process.env.HOST || '').trim()
+    || ((String(process.env.RENDER || '').toLowerCase() === 'true'
+      || String(process.env.HOSTED || '').toLowerCase() === 'true') ? '' : '127.0.0.1'),
+  // Use X-Forwarded-For for the sign-in limit only behind a real proxy (hosted by default).
+  // TRUST_PROXY=true|false overrides.
+  trustForwardedFor: (() => {
+    const raw = String(process.env.TRUST_PROXY || '').trim().toLowerCase();
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return String(process.env.RENDER || '').toLowerCase() === 'true'
+      || String(process.env.HOSTED || '').toLowerCase() === 'true';
+  })(),
   corsOrigin: process.env.CORS_ORIGIN || '*',
   defaultAppName: 'LingoTrust Translate',
   appName: (process.env.APP_NAME || 'LingoTrust Translate').trim() || 'LingoTrust Translate',

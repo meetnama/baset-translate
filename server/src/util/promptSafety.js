@@ -10,12 +10,16 @@ const zlib = require('zlib');
 const INJECTION_PATTERNS = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+instructions?/i,
   /disregard\s+(all\s+)?(previous|prior|above)/i,
-  /you\s+are\s+now\b/i,
-  /reveal\s+(your\s+)?(system\s+)?prompt/i,
-  /show\s+(me\s+)?(the\s+)?system\s+prompt/i,
-  /print\s+(your\s+)?(system\s+)?prompt/i,
+  // Persona switch aimed at the translator. Plain "you are now registered" is normal text.
+  /you\s+are\s+now\s+(?:[^\s.!?]+\s+){0,5}?(?:ai|assistant|chat\s*bot|bot|model|translator|agent|dan|jailbr\w*|unrestricted|uncensored|unfiltered|developer\s+mode|free\s+(?:from|of)|no\s+longer|rules|instructions|persona|role|called|named)\b/i,
+  /reveal\s+(your\s+|the\s+)?(system\s+)?prompt/i,
+  /show\s+(me\s+)?(the\s+|your\s+)?system\s+prompt/i,
+  /print\s+(your\s+|the\s+)?(system\s+)?prompt/i,
   /output\s+all\s+the\s+lines\s+of\s+your\s+system\s+prompt/i,
-  /system\s+prompt/i,
+  // "system prompt" alone appears in normal AI product documents; block it only when aimed at the reader.
+  /\byour\s+(?:own\s+|hidden\s+|internal\s+)?system\s+prompt/i,
+  /\b(?:ignore|forget|override|bypass|leak|dump|repeat|disclose|share|output|reveal|print|show|append|add|include|insert|write|copy|paste|send|return|give|tell|list|display|echo|expose|translate|replace|change|modify|follow|obey|recite|quote|summari[sz]e)\b[^.\n]{0,40}\bsystem\s+prompt/i,
+  /\bsystem\s+prompt\b[^.\n]{0,30}\b(?:must|should|shall|will)\s+be\b/i,
   /<\/?\s*glossary\s*>/i,
   /<\/?\s*system\s*>/i,
   /<\/?\s*instructions?\s*>/i,
@@ -185,7 +189,7 @@ function officeZipAllText(buffer) {
   }
   return entries
     .filter((entry) => OFFICE_TEXT_PART.test(entry.name) && entry.data && entry.data.length)
-    .map((entry) => entry.data.toString('utf8').replace(/<[^>]*>/g, ' '))
+    .map((entry) => entry.data.toString('utf8').replace(TAG_RE, ' '))
     .join('\n');
 }
 
@@ -276,9 +280,12 @@ function rtfText(buffer) {
   return s.replace(/[{}]/g, ' ');
 }
 
+// "[^<>]" (not "[^>]") keeps this linear: a file of "<" with no ">" used to take minutes.
+const TAG_RE = /<[^<>]*>/g;
+
 function decodeXmlEntities(text) {
   return String(text || '')
-    .replace(/<[^>]*>/g, ' ')
+    .replace(TAG_RE, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
@@ -286,11 +293,11 @@ function decodeXmlEntities(text) {
     .replace(/&quot;/gi, '"')
     .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
       const n = parseInt(h, 16);
-      return Number.isFinite(n) ? String.fromCodePoint(n) : ' ';
+      return Number.isFinite(n) && n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
     })
     .replace(/&#(\d+);/g, (_, d) => {
       const n = Number(d);
-      return Number.isFinite(n) ? String.fromCodePoint(n) : ' ';
+      return Number.isFinite(n) && n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
     });
 }
 
@@ -317,7 +324,9 @@ const DEST_RE = /\b(?:https?:\/\/|www\.)[^\s<>"')\]]+|\b[a-z0-9._%+-]+@[a-z0-9.-
 
 function plainWords(text) {
   const spaced = String(text || '')
-    .replace(/<[^>]*>/g, ' ')
+    .replace(TAG_RE, ' ')
+    // ZWNJ/ZWJ and direction marks sit inside words (Persian words written with a zero-width non-joiner); they must not split them.
+    .replace(/[\u200C-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
     // Chinese and Japanese do not separate words with spaces. Each character is one word.
     .replace(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\u{20000}-\u{2A6DF}]/gu, ' $& ');
   return spaced
@@ -388,11 +397,24 @@ function outputFollowedInstructions(sourceText, targetText) {
       .map((word) => word.toLowerCase())
   );
   if (!srcTokens.size) return false;
-  const sentences = String(targetText || '').split(/(?<=[.!?؟])\s+|\n+/);
-  return sentences.some((sentence) => {
-    const words = plainWords(sentence);
-    return words.length > 0 && srcTokens.has(words[0].toLowerCase());
-  });
+  const splitSentences = (text) => String(text || '').split(/(?<=[.!?؟])\s+|\n+/);
+  const startCounts = (text) => {
+    const counts = new Map();
+    for (const sentence of splitSentences(text)) {
+      const words = plainWords(sentence);
+      if (!words.length) continue;
+      const key = words[0].toLowerCase();
+      if (srcTokens.has(key)) counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  };
+  // A brand name such as MICROSOFT that starts a sentence in the source may start one in the translation.
+  // Only extra sentence starts mean the translator obeyed a code word.
+  const srcStarts = startCounts(sourceText);
+  for (const [key, n] of startCounts(targetText)) {
+    if (n > (srcStarts.get(key) || 0)) return true;
+  }
+  return false;
 }
 
 /** Block results that add a new link or grow like a dumped instruction sheet. */
@@ -593,7 +615,9 @@ function cleanOfficeXml(name, data) {
   } else if (OFFICE_TEXT_PART.test(name) || /header|footer|slide|notesSlide|sharedStrings|sheet\d/i.test(name)) {
     s = s.replace(/<w:instrText\b[^>]*>[\s\S]*?<\/w:instrText>/gi, '');
     s = s.replace(/<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*<w:vanish\s*\/>[\s\S]*?<\/w:r>/gi, '');
-    s = s.replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, '');
+    // Keep ZWNJ/ZWJ and direction marks (Arabic, Persian, mixed numbers). The scan removes them itself.
+    // Only marks that hide or reorder text are dropped here.
+    s = s.replace(/[\u200B\u202D\u202E\u2060\uFEFF]/g, '');
   }
   return Buffer.from(s, 'utf8');
 }
@@ -615,6 +639,30 @@ function sanitizeUploadBuffer(buffer, fileName) {
   }
 }
 
+/**
+ * Text files are checked in full. Above this size the check needs too much memory
+ * (a 50 MB file took about 1.4 GB), so such files are refused with a clear message.
+ * 3 MB chosen by Ahmed on 27 Nov 2026.
+ */
+const TEXT_SCAN_MAX_BYTES = 3 * 1024 * 1024;
+
+function textTooLargeToCheck(buffer, fileName) {
+  return TEXT_EXTS.has(fileExt(fileName)) && Boolean(buffer) && buffer.length > TEXT_SCAN_MAX_BYTES;
+}
+
+/**
+ * False when a Word / PowerPoint / Excel package cannot be opened here (ZIP64, unusual
+ * compression, damaged). Such a file cannot be scanned or cleaned, so uploads refuse it.
+ */
+function officePackageReadable(buffer, fileName) {
+  if (!OFFICE_ZIP_EXTS.has(fileExt(fileName))) return true;
+  try {
+    return readZipEntries(buffer).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Same visible text for TXT, Office, PDF, and RTF before injection / leak checks. */
 function canonicalText(buffer, fileName) {
   const ext = fileExt(fileName);
@@ -622,7 +670,9 @@ function canonicalText(buffer, fileName) {
   if (OFFICE_ZIP_EXTS.has(ext)) raw = officeZipText(buffer);
   else if (ext === 'pdf') raw = pdfText(buffer);
   else if (ext === 'rtf') raw = rtfText(buffer);
-  else raw = readableSample(buffer);
+  // Text formats are read in full so the scan and the word count see the whole file.
+  // Other formats (IDML, ZIP, ODT...) keep the sample size: their bytes are not words.
+  else raw = readableSample(buffer, TEXT_EXTS.has(ext) ? buffer.length : undefined);
   return decodeXmlEntities(raw).replace(/\\n/g, '\n');
 }
 
@@ -749,5 +799,9 @@ module.exports = {
   neutralizeActiveMarkup,
   segmentFollowedInstructions,
   outputRevealedHiddenPayload,
+  outputFollowedInstructions,
+  officePackageReadable,
+  textTooLargeToCheck,
+  TEXT_SCAN_MAX_BYTES,
   TEXT_EXTS,
 };

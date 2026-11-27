@@ -128,6 +128,8 @@ router.patch('/users/:username', requireAuth, requireAdmin, (req, res) => {
   if (body.password != null && String(body.password).length) {
     const pw = setUserPassword(username, body.password);
     if (!pw.ok) return res.status(400).json({ error: pw.error });
+    // Changing your own password ends old sessions; keep this one signed in.
+    if (username === req.user) setSessionCookie(res, username);
   }
   if (body.role != null) {
     const role = setUserRole(username, body.role);

@@ -38,6 +38,37 @@ function checkUploadFiles(list, allowedExts) {
   return { next, skipped };
 }
 
+// The run being shown, so a page reload or a dropped connection can come back to it.
+const ACTIVE_RUN_KEY = 'lt.activeRun';
+
+function rememberRun(id, user) {
+  try {
+    localStorage.setItem(ACTIVE_RUN_KEY, JSON.stringify({ id, user: user || '' }));
+  } catch {
+    /* storage blocked: resume is just not available */
+  }
+}
+
+function forgetRun() {
+  try {
+    localStorage.removeItem(ACTIVE_RUN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function recalledRunId(user) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ACTIVE_RUN_KEY) || 'null');
+    return saved && saved.id && (saved.user || '') === (user || '') ? String(saved.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+// About 30 seconds of failed checks before giving up (the server keeps translating).
+const POLL_MAX_FAILURES = 25;
+
 async function api(url, options = {}) {
   const res = await fetch(url, { credentials: 'include', ...options });
   return res;
@@ -1102,6 +1133,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [run, setRun] = useState(null);
   const [error, setError] = useState('');
+  const [pollNote, setPollNote] = useState('');
   const [wordQuota, setWordQuota] = useState(null);
   const [appName, setAppName] = useState(DEFAULT_APP_NAME);
   const inputRef = useRef(null);
@@ -1175,6 +1207,90 @@ export default function App() {
       /* ignore */
     }
   }, []);
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = null;
+  }, []);
+
+  /** Check one run until it ends. Short connection drops are retried, not fatal. */
+  const pollRun = useCallback((id) => {
+    stopPolling();
+    let failures = 0;
+    const transient = (message) => {
+      failures += 1;
+      if (failures >= POLL_MAX_FAILURES) {
+        stopPolling();
+        setBusy(false);
+        setPollNote('');
+        setError(message);
+        return;
+      }
+      setPollNote('Lost contact with the server. Retrying…');
+    };
+    pollRef.current = setInterval(async () => {
+      let s;
+      let body;
+      try {
+        s = await api(`/api/translate/${id}`);
+        body = await s.json().catch(() => ({}));
+      } catch {
+        transient('Lost contact with the server. The translation may still be running: reload the page to check again.');
+        return;
+      }
+      if (s.status === 401) {
+        stopPolling();
+        setBusy(false);
+        setPollNote('');
+        setUser(null);
+        setIsAdmin(false);
+        return;
+      }
+      if (s.status >= 500) {
+        transient(body.error || `Couldn’t check translation progress (HTTP ${s.status}).`);
+        return;
+      }
+      failures = 0;
+      setPollNote('');
+      if (!s.ok) {
+        stopPolling();
+        setBusy(false);
+        if (s.status === 404) forgetRun();
+        setError(body.error || `Couldn’t check translation progress (HTTP ${s.status}).`);
+        return;
+      }
+      setRun(body);
+      if (body.status === 'completed' || body.status === 'failed') {
+        stopPolling();
+        setBusy(false);
+        refreshQuota();
+      }
+    }, 1200);
+  }, [stopPolling, refreshQuota]);
+
+  // After a reload or a restart, show the last run again (and keep following it if it still runs).
+  useEffect(() => {
+    if (!authReady || !signedIn) return undefined;
+    const id = recalledRunId(user);
+    if (!id) return undefined;
+    let cancelled = false;
+    api(`/api/translate/${id}`)
+      .then(async (r) => {
+        const body = await r.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!r.ok) {
+          if (r.status === 404) forgetRun();
+          return;
+        }
+        setRun(body);
+        if (body.status === 'queued' || body.status === 'processing') {
+          setBusy(true);
+          pollRun(id);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [authReady, signedIn, user, pollRun]);
 
   useEffect(() => {
     if (!signedIn) return undefined;
@@ -1318,33 +1434,8 @@ export default function App() {
         throw new Error(data.error || `Couldn’t start translation (HTTP ${res.status}).`);
       }
       setRun(data);
-      pollRef.current = setInterval(async () => {
-        try {
-          const s = await api(`/api/translate/${data.id}`);
-          const body = await s.json();
-          if (s.status === 401) {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setBusy(false);
-            setUser(null);
-            setIsAdmin(false);
-            return;
-          }
-          if (!s.ok) throw new Error(body.error || `Couldn’t check translation progress (HTTP ${s.status}).`);
-          setRun(body);
-          if (body.status === 'completed' || body.status === 'failed') {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setBusy(false);
-            refreshQuota();
-          }
-        } catch (err) {
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-          setBusy(false);
-          setError(err.message || 'Translation stopped, and no reason was returned.');
-        }
-      }, 1200);
+      rememberRun(data.id, user);
+      pollRun(data.id);
     } catch (err) {
       setBusy(false);
       setError(err.message || 'Translation stopped, and no reason was returned.');
@@ -1352,9 +1443,11 @@ export default function App() {
   };
 
   const startNewTranslate = () => {
+    forgetRun();
     setFiles([]);
     setRun(null);
     setError('');
+    setPollNote('');
     setFileNote('');
     setBusy(false);
     if (pollRef.current) {
@@ -1550,8 +1643,8 @@ export default function App() {
         </>
       ) : (
         <>
-      {(error || metaError || fileNote) && (
-        <div className="error-banner">{error || metaError || fileNote}</div>
+      {(error || metaError || fileNote || pollNote) && (
+        <div className="error-banner">{error || metaError || fileNote || pollNote}</div>
       )}
 
       {wordQuota && !wordQuota.unlimited && !isAdmin && (

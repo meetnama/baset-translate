@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
+const { writeJsonSafe, readJsonSafe } = require('../util/safeJson');
 
 const PREMIUM_AI_TEMPLATE_UID = 'rSLTo7avyCpO65101YU4cb';
 const FULL_WORKFLOW_TEMPLATE_UID = 'FZg60dEA9Yj4nyvp1ka1K4';
@@ -47,7 +48,7 @@ function seedDefaults() {
 function persist() {
   fs.mkdirSync(config.dataDir, { recursive: true });
   const list = [...customers.values()];
-  fs.writeFileSync(customersFile, JSON.stringify({ customers: list }, null, 2), 'utf8');
+  writeJsonSafe(customersFile, { customers: list });
 }
 
 function rewriteUserCustomerIds() {
@@ -66,7 +67,7 @@ function rewriteUserCustomerIds() {
       }
     }
     if (changed) {
-      fs.writeFileSync(usersFile, JSON.stringify({ users: list }, null, 2), 'utf8');
+      writeJsonSafe(usersFile, { ...raw, users: list });
     }
   } catch (err) {
     console.error('Failed to migrate user customer ids:', err.message);
@@ -89,7 +90,7 @@ function rewriteWordStatCustomerIds() {
       }
     }
     if (changed) {
-      fs.writeFileSync(statsFile, JSON.stringify(raw, null, 2), 'utf8');
+      writeJsonSafe(statsFile, raw);
     }
   } catch (err) {
     console.error('Failed to migrate word-stat customer ids:', err.message);
@@ -150,21 +151,20 @@ function migrateLegacyIds() {
 
 function loadFromDisk() {
   customers = new Map();
-  if (!fs.existsSync(customersFile)) {
+  // Damaged file: use the backup, or stop. Never overwrite it with the defaults.
+  const { data: raw } = readJsonSafe(customersFile);
+  if (raw == null) {
     for (const row of seedDefaults()) customers.set(row.id, row);
     persist();
     rewriteUserCustomerIds();
     return;
   }
-  try {
-    const raw = JSON.parse(fs.readFileSync(customersFile, 'utf8'));
+  {
     const list = Array.isArray(raw?.customers) ? raw.customers : [];
     for (const row of list) {
       const item = normalize(row, { keepId: true });
       if (item) customers.set(item.id, item);
     }
-  } catch (err) {
-    console.error('Failed to read customers.json:', err.message);
   }
   if (!customers.size) {
     for (const row of seedDefaults()) customers.set(row.id, row);

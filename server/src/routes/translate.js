@@ -22,6 +22,9 @@ const {
   estimateUploadWords,
   sanitizeUploadBuffer,
   rtfToPlainTextBuffer,
+  officePackageReadable,
+  textTooLargeToCheck,
+  TEXT_SCAN_MAX_BYTES,
 } = require('../util/promptSafety');
 
 /** Keep only language codes the translation service actually knows. */
@@ -37,7 +40,7 @@ function canonicalLanguageCodes(sourceLang, targetLangs, languages) {
   for (const raw of targetLangs || []) {
     const code = byCode.get(String(raw || '').trim().toLowerCase()) || '';
     if (!code) unknownTarget = true;
-    else targets.push(code);
+    else if (!targets.includes(code)) targets.push(code);
   }
   return { source, targets, unknownTarget };
 }
@@ -98,7 +101,8 @@ const upload = multer({
 });
 
 router.get('/health', (_req, res) => {
-  res.json({ ok: true });
+  // "app" lets the launcher tell this server apart from another program on the port.
+  res.json({ ok: true, app: 'lingotrust-translate' });
 });
 
 router.get('/meta', async (req, res) => {
@@ -191,6 +195,18 @@ router.post('/translate', upload.array('files', 20), async (req, res) => {
         if (isEmptyUploadBuffer(buf)) {
           cleanupUploads(files);
           return res.status(400).json({ error: `${f.originalname} is empty. Add content and try again.` });
+        }
+        if (textTooLargeToCheck(buf, f.originalname)) {
+          cleanupUploads(files);
+          return res.status(400).json({
+            error: `${f.originalname} is larger than ${Math.round(TEXT_SCAN_MAX_BYTES / 1048576)} MB of text. Split it into smaller files and upload them.`,
+          });
+        }
+        if (!officePackageReadable(buf, f.originalname)) {
+          cleanupUploads(files);
+          return res.status(400).json({
+            error: `${f.originalname} could not be opened for checking. Open it in Office, save it again, and upload the new file.`,
+          });
         }
         buf = sanitizeUploadBuffer(buf, f.originalname);
         fs.writeFileSync(f.path, buf);

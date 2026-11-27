@@ -6,6 +6,7 @@ const config = require('./config');
 const COOKIE_NAME = 'lt_session';
 const usersFile = path.join(config.dataDir, 'users.json');
 const { getUserWordUsage } = require('./services/wordStats');
+const { writeJsonSafe, readJsonSafe } = require('./util/safeJson');
 
 /** @type {Map<string, { passwordHash: string, role: 'admin' | 'user', allowedCustomerIds?: string[], wordQuota?: number | null }>} */
 let users = new Map();
@@ -60,13 +61,33 @@ function avatarDir() {
   return path.join(config.dataDir, 'avatars');
 }
 
+/** One file name per user. Hex keeps "a@b" and "a_b" apart. */
 function avatarFileName(username, ext) {
+  return `u-${Buffer.from(String(username || ''), 'utf8').toString('hex')}.${ext}`;
+}
+
+/** Name used before 27 Nov 2026; "a@b" and "a_b" both mapped to "a_b". */
+function legacyAvatarFileName(username, ext) {
   const safe = String(username || '').replace(/[^a-zA-Z0-9._-]/g, '_');
   return `${safe}.${ext}`;
 }
 
+/** The old name can be used only when no other account maps to it. */
+function legacyAvatarUnambiguous(username) {
+  const key = legacyAvatarFileName(username, 'x');
+  let count = 0;
+  for (const name of users.keys()) {
+    if (legacyAvatarFileName(name, 'x') === key) count += 1;
+  }
+  return count <= 1;
+}
+
 function avatarFilePath(username, ext) {
   return path.join(avatarDir(), avatarFileName(username, ext));
+}
+
+function legacyAvatarFilePath(username, ext) {
+  return path.join(avatarDir(), legacyAvatarFileName(username, ext));
 }
 
 function detectAvatar(buffer) {
@@ -80,9 +101,14 @@ function detectAvatar(buffer) {
 }
 
 function removeAvatarFiles(username) {
+  const legacyOk = legacyAvatarUnambiguous(username);
   for (const ext of AVATAR_EXT) {
     const file = avatarFilePath(username, ext);
     if (fs.existsSync(file)) fs.unlinkSync(file);
+    if (legacyOk) {
+      const old = legacyAvatarFilePath(username, ext);
+      if (fs.existsSync(old)) fs.unlinkSync(old);
+    }
   }
 }
 
@@ -108,16 +134,24 @@ function persist() {
       out.wordQuota = row.wordQuota;
     }
     if (row.avatarExt) out.avatarExt = row.avatarExt;
+    if (row.sessionVersion) out.sessionVersion = row.sessionVersion;
     return out;
   });
-  fs.writeFileSync(usersFile, JSON.stringify({ users: list }, null, 2), 'utf8');
+  writeJsonSafe(usersFile, { users: list });
+}
+
+function normalizeSessionVersion(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function loadFromDisk() {
   users = new Map();
-  if (!fs.existsSync(usersFile)) return;
-  try {
-    const raw = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
+  // A damaged users.json must stop the server. Starting empty would drop every account,
+  // or open the app with no sign-in at all when no admin is set in .env.
+  const { data: raw } = readJsonSafe(usersFile);
+  if (raw == null) return;
+  {
     const list = Array.isArray(raw?.users) ? raw.users : [];
     for (const row of list) {
       const username = String(row.username || '').trim();
@@ -128,10 +162,9 @@ function loadFromDisk() {
         allowedCustomerIds: Array.isArray(row.allowedCustomerIds) ? row.allowedCustomerIds : undefined,
         wordQuota: row.role === 'admin' ? null : normalizeWordQuota(row.wordQuota),
         avatarExt: normalizeAvatarExt(row.avatarExt),
+        sessionVersion: normalizeSessionVersion(row.sessionVersion),
       });
     }
-  } catch (err) {
-    console.error('Failed to read users.json:', err.message);
   }
 }
 
@@ -572,6 +605,8 @@ function createUser({ username, password, role = 'user', allowedCustomerIds, wor
           ? (normalizeAllowed(allowedCustomerIds) || [])
           : undefined,
     wordQuota: r === 'admin' ? null : normalizeWordQuota(wordQuota),
+    // Fresh value: a session left from a deleted account with the same name stays invalid.
+    sessionVersion: Date.now(),
   });
   persist();
   return { ok: true, user: publicUser(u, users.get(u), { includeUsage: true }) };
@@ -584,7 +619,12 @@ function setUserPassword(username, password) {
   const strength = validatePasswordStrength(p, u);
   if (!strength.ok) return strength;
   const row = users.get(u);
-  users.set(u, { ...row, passwordHash: hashPassword(p) });
+  // Signs out every session that used the old password.
+  users.set(u, {
+    ...row,
+    passwordHash: hashPassword(p),
+    sessionVersion: Math.max(Date.now(), normalizeSessionVersion(row.sessionVersion) + 1),
+  });
   persist();
   return { ok: true };
 }
@@ -697,8 +737,13 @@ function readUserAvatar(username) {
   const ext = normalizeAvatarExt(users.get(u)?.avatarExt);
   if (!ext) return null;
   const file = avatarFilePath(u, ext);
-  if (!fs.existsSync(file)) return null;
-  return { file, ext };
+  if (fs.existsSync(file)) return { file, ext };
+  // Photo saved before 27 Nov 2026 under the old name.
+  if (legacyAvatarUnambiguous(u)) {
+    const old = legacyAvatarFilePath(u, ext);
+    if (fs.existsSync(old)) return { file: old, ext };
+  }
+  return null;
 }
 
 function signToken(payload) {
@@ -718,7 +763,10 @@ function verifyToken(token) {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (!payload?.u || !payload?.exp || Date.now() > payload.exp) return null;
-    if (!users.has(payload.u)) return null;
+    const row = users.get(payload.u);
+    if (!row) return null;
+    // Old cookies have no "v"; they match accounts whose password was never changed since.
+    if (normalizeSessionVersion(payload.v) !== normalizeSessionVersion(row.sessionVersion)) return null;
     return payload;
   } catch {
     return null;
@@ -756,8 +804,10 @@ function cookieOptions() {
 }
 
 function setSessionCookie(res, username) {
+  const row = getUserRecord(username);
   const token = signToken({
     u: username,
+    v: normalizeSessionVersion(row?.sessionVersion),
     exp: Date.now() + config.auth.sessionDays * 24 * 60 * 60 * 1000,
   });
   const parts = cookieOptions();
@@ -835,6 +885,13 @@ function importUsersSnapshot(list) {
     const role = row.role === 'admin' ? 'admin' : 'user';
     if (role === 'admin') admins += 1;
     const prev = users.get(u);
+    // Same password as here: keep sessions. New password: old sessions end.
+    const sessionVersion = prev && prev.passwordHash === hash
+      ? normalizeSessionVersion(prev.sessionVersion)
+      : Math.max(
+        normalizeSessionVersion(row.sessionVersion),
+        prev ? normalizeSessionVersion(prev.sessionVersion) + 1 : 0
+      );
     next.set(u, {
       passwordHash: hash,
       role,
@@ -846,6 +903,7 @@ function importUsersSnapshot(list) {
             : undefined,
       wordQuota: role === 'admin' ? null : normalizeWordQuota(row.wordQuota),
       avatarExt: normalizeAvatarExt(row.avatarExt) || prev?.avatarExt,
+      sessionVersion,
     });
   }
   if (!next.size) return { ok: false, error: 'No valid users in snapshot.' };

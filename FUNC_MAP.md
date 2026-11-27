@@ -25,7 +25,7 @@ Styles: `client/src/styles.css`. Bootstrap: `client/src/main.jsx`.
 
 | Symbol | Role |
 |---|---|
-| `armWatchdog` | Local-only: exit if heartbeats stop (~45s) |
+| `armWatchdog` | Local-only: exit if heartbeats stop (~150s), never while a run is active (util/localLifecycle.js) |
 | `publicApi` set | Paths that skip auth (`/login`, `/logout`, `/me`, `/health`, `/heartbeat`, `/shutdown`) |
 | `POST /api/heartbeat` | Keepalive; cancels pending shutdown |
 | `POST|GET /api/shutdown` | Local: exit after short grace (refresh-safe); ignored when hosted |

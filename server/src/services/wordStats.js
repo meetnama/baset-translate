@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const config = require('../config');
+const { writeJsonSafe, readJsonSafe } = require('../util/safeJson');
 
 const statsFile = path.join(config.dataDir, 'word-stats.json');
 
@@ -16,23 +17,18 @@ function dateKey(iso) {
 }
 
 function persist() {
-  fs.mkdirSync(config.dataDir, { recursive: true });
-  fs.writeFileSync(statsFile, JSON.stringify(store, null, 2), 'utf8');
+  writeJsonSafe(statsFile, store);
 }
 
 function loadFromDisk() {
   store = { records: [] };
-  if (!fs.existsSync(statsFile)) {
+  // Damaged file: use the backup, or stop. Starting at zero would reset every word quota.
+  const { data: raw } = readJsonSafe(statsFile);
+  if (raw == null) {
     persist();
     return;
   }
-  try {
-    const raw = JSON.parse(fs.readFileSync(statsFile, 'utf8'));
-    store.records = Array.isArray(raw?.records) ? raw.records : [];
-  } catch (err) {
-    console.error('Failed to read word-stats.json:', err.message);
-    store.records = [];
-  }
+  store.records = Array.isArray(raw?.records) ? raw.records : [];
 }
 
 function recordWordStat(entry) {

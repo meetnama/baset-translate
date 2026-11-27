@@ -79,7 +79,18 @@ function useSharedLoginLimitStore(filePath) {
   }
 }
 
+/** Drop rows that hold nothing any more, so made-up names and addresses cannot grow the list forever. */
+function pruneStaleBuckets(t = now()) {
+  for (const [key, b] of buckets) {
+    if (b.lockedUntil > t || b.nextAllowedAt > t) continue;
+    if (t - b.windowStart <= WINDOW_MS) continue;
+    if ((b.attempts || []).some((ts) => ts > t - BURST_WINDOW_MS)) continue;
+    buckets.delete(key);
+  }
+}
+
 function persistBuckets() {
+  pruneStaleBuckets();
   if (!storeFile) return;
   const data = {};
   for (const [key, row] of buckets) data[key] = row;
@@ -100,10 +111,20 @@ function normalizeAccount(username) {
     .toLowerCase();
 }
 
+// Behind Render / cPanel the visitor's address is only in X-Forwarded-For.
+// On a local server anyone can type that header, so it is ignored there (see index.js).
+let trustForwardedFor = true;
+
+function setTrustForwardedFor(value) {
+  trustForwardedFor = Boolean(value);
+}
+
 function clientIp(req) {
-  const xf = String(req.headers['x-forwarded-for'] || '')
-    .split(',')[0]
-    .trim();
+  const xf = trustForwardedFor
+    ? String(req.headers['x-forwarded-for'] || '')
+      .split(',')[0]
+      .trim()
+    : '';
   if (xf) return xf;
   return String(req.socket?.remoteAddress || req.ip || 'unknown');
 }
@@ -249,5 +270,6 @@ module.exports = {
   recordLoginSuccess,
   _resetLoginRateLimitForTests,
   useSharedLoginLimitStore,
+  setTrustForwardedFor,
   normalizeAccount,
 };

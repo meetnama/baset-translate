@@ -9,6 +9,11 @@ const { upstreamErrorMessage, publicErrorText } = require('../util/publicError')
  * Supports platform access tokens (exchanged for a short-lived JWT)
  * and legacy ApiToken strings.
  */
+const REQUEST_TIMEOUT_MS = 60 * 1000;
+const LONG_TIMEOUT_MS = 10 * 60 * 1000; // uploads and downloads (up to the upload size limit)
+const RETRY_DELAYS_MS = [1000, 3000];
+const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+
 class LiveTmsClient {
   constructor(config) {
     this.baseUrl = config.baseUrl;
@@ -22,6 +27,7 @@ class LiveTmsClient {
     this._jwtExpiresAt = 0;
     this._languagesCache = null;
     this._languagesCachedAt = 0;
+    this.retryDelaysMs = RETRY_DELAYS_MS;
   }
 
   async _ensureAuthHeader() {
@@ -58,6 +64,7 @@ class LiveTmsClient {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
           body,
+          signal: AbortSignal.timeout(30 * 1000),
         });
         const text = await res.text();
         if (!res.ok) {
@@ -91,13 +98,41 @@ class LiveTmsClient {
     };
   }
 
-  async _request(method, apiPath, { headers = {}, body, raw = false } = {}) {
+  /**
+   * Every call has a time limit, so a stuck connection cannot hang a translation.
+   * Only reads (GET) are retried. Creating a project, uploading a file, or starting
+   * a translation is never sent twice (that caused duplicate translations before).
+   */
+  async _request(method, apiPath, { headers = {}, body, raw = false, timeoutMs } = {}) {
     const url = `${this.baseUrl}${apiPath}`;
-    const res = await fetch(url, {
-      method,
-      headers: await this._headers(headers),
-      body,
-    });
+    const limit = timeoutMs > 0 ? timeoutMs : (raw ? LONG_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+    const canRetry = method === 'GET';
+    let res;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await this._fetch(url, {
+          method,
+          headers: await this._headers(headers),
+          body,
+          signal: AbortSignal.timeout(limit),
+        });
+      } catch (err) {
+        if (canRetry && attempt < this.retryDelaysMs.length) {
+          await new Promise((r) => setTimeout(r, this.retryDelaysMs[attempt]));
+          continue;
+        }
+        if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+          throw new Error(`The translation service did not answer within ${Math.round(limit / 1000)} seconds. Try again.`);
+        }
+        throw new Error(`Could not reach the translation service (${err?.cause?.code || err?.message || 'network error'}). Check the internet connection and try again.`);
+      }
+      if (canRetry && RETRY_STATUS.has(res.status) && attempt < this.retryDelaysMs.length) {
+        try { await res.arrayBuffer(); } catch { /* drain */ }
+        await new Promise((r) => setTimeout(r, this.retryDelaysMs[attempt]));
+        continue;
+      }
+      break;
+    }
 
     if (!res.ok) {
       let detail = '';
@@ -121,6 +156,11 @@ class LiveTmsClient {
     } catch {
       return text;
     }
+  }
+
+  /** Separate so tests can replace the network. */
+  _fetch(url, options) {
+    return fetch(url, options);
   }
 
   async ping() {
@@ -253,6 +293,7 @@ class LiveTmsClient {
     const memsource = JSON.stringify({ targetLangs });
     const disposition = `filename*=UTF-8''${encodeURIComponent(fileName)}`;
     return this._request('POST', `/api2/v1/projects/${projectUid}/jobs`, {
+      timeoutMs: LONG_TIMEOUT_MS, // large files take a while to upload
       headers: {
         Accept: '*/*',
         Memsource: memsource,
