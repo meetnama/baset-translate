@@ -2,6 +2,8 @@
 
 Use this before opening code. Paths are relative to `lingotrust-translate/`.
 Styles for all UI live in `client/src/styles.css`. Entry: `client/src/main.jsx` → `App.jsx`.
+Since 3 Dec 2026 `App.jsx` is split: where the table says `App.jsx` (`Name`), the component `Name` is now in `client/src/components/Name.jsx`
+(the translate screen itself: `components/TranslateView.jsx`); helpers are in `client/src/lib/` and `client/src/hooks/`. See FUNC_MAP.md.
 
 | UI element / screen | Primary file(s) | Related API / server |
 |---|---|---|

@@ -21,6 +21,18 @@ Entry points only. Paths relative to `lingotrust-translate/`. Prefer this over r
 
 Styles: `client/src/styles.css`. Bootstrap: `client/src/main.jsx`.
 
+**Where each symbol lives since 3 Dec 2026** (`App.jsx` was one file of 1,989 lines; same code, moved unchanged):
+
+| File under `client/src/` | Symbols |
+|---|---|
+| `App.jsx` | `App` (state, effects, `startTranslate`, `logout`, `addFiles`, `onDrop`, `startNewTranslate`, `setSource`, `toggleTarget`, header) |
+| `components/TranslateView.jsx` | the translate screen that `App` shows (languages, files, progress, downloads); gets its values from `App` as props |
+| `components/LoginScreen.jsx`, `ManageUsers.jsx`, `UserEditorDialog.jsx`, `ManageCustomers.jsx`, `ManageWordStats.jsx` | the screens of the same names |
+| `components/Lang.jsx`, `UserAvatar.jsx`, `BrandLogo.jsx` | `LangFlag`, `LangName`, `UserAvatar`, `BrandLogo` |
+| `hooks/useSmoothProgress.js` | `useSmoothProgress` |
+| `lib/api.js`, `lib/runs.js`, `lib/format.js` | `api`; `rememberRun`, `forgetRun`, `recalledRunId`, `POLL_MAX_FAILURES`; `productHeading`, `bytes`, `extOf`, `checkUploadFiles` |
+| `lib/passwords.js`, `lib/flags.js`, `lib/users.js` | `validatePasswordClient`, `PASSWORD_HINT`; `flagIso`; `userInitials`, `processLabel`, `userSummaryLine`, `quotaLabel`, `formatStatDate` |
+
 ## HTTP / process (`server/src/index.js`)
 
 | Symbol | Role |
